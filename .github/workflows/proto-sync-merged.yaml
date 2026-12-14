@@ -1,7 +1,7 @@
 name: Proto sync merge cleanup
 
-on: # zizmor: ignore[dangerous-triggers] Observer only reads API data; no PR code is executed.
-  pull_request_target:
+on:
+  pull_request:
     types: [closed]
     branches: [main]
 
