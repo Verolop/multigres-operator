@@ -604,6 +604,74 @@ func TestHandleDeletion(t *testing.T) {
 			},
 		)
 	}
+
+	for _, disappeared := range []bool{true, false} {
+		t.Run(
+			fmt.Sprintf("PVC release during deletion (disappeared=%v)", disappeared),
+			func(t *testing.T) {
+				shard := baseShard.DeepCopy()
+				shard.Finalizers = []string{shardFinalizer}
+				shard.Spec.PVCDeletionPolicy = &multigresv1alpha1.PVCDeletionPolicy{
+					WhenDeleted: multigresv1alpha1.RetainPVCRetentionPolicy,
+				}
+				// A policy change has not yet released the old Delete-policy reference.
+				pvc := buildDeletionTestBackupPVC(t, shard, scheme)
+				base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(shard, pvc).Build()
+				c := interceptor.NewClient(base, interceptor.Funcs{
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if _, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+							if !disappeared {
+								return fmt.Errorf("PVC release refused")
+							}
+							// The list saw the PVC, but another actor removes it before the patch.
+							if err := c.Delete(ctx, pvc); err != nil {
+								return err
+							}
+						}
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+				})
+				r := &ShardReconciler{
+					Client:   c,
+					Scheme:   scheme,
+					Recorder: record.NewFakeRecorder(10),
+				}
+				key := client.ObjectKeyFromObject(shard)
+				_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+				if (err == nil) != disappeared {
+					t.Fatalf("Reconcile() error = %v, want success=%v", err, disappeared)
+				}
+				got := &multigresv1alpha1.Shard{}
+				err = base.Get(t.Context(), key, got)
+				if disappeared {
+					if !apierrors.IsNotFound(err) {
+						t.Fatalf(
+							"Shard should finish deletion after the PVC disappears, got %v",
+							err,
+						)
+					}
+				} else {
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Contains(got.Finalizers, shardFinalizer) {
+						t.Fatal("failed PVC release must preserve the Shard finalizer")
+					}
+					retained := &corev1.PersistentVolumeClaim{}
+					if err := base.Get(
+						t.Context(),
+						client.ObjectKeyFromObject(pvc),
+						retained,
+					); err != nil {
+						t.Fatal(err)
+					}
+					if !metav1.IsControlledBy(retained, shard) {
+						t.Fatal("refused release unexpectedly changed PVC ownership")
+					}
+				}
+			},
+		)
+	}
 }
 
 // buildDeletionTestBackupPVC is the shard's shared backup PVC as the
